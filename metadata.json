@@ -1,0 +1,6 @@
+{
+  "name": "LifeShare BloodConnect",
+  "description": "Connect voluntary blood donors with people in need through real-time donor search, availability management, and secure registration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
