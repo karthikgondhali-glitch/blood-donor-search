@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import {
   buildBloodBankRequestPushPayload,
   buildDirectionsUrl,
@@ -31,6 +30,7 @@ import {
   updateBloodBankInventoryAtomically,
   upsertBloodBankFcmToken,
 } from './bloodBankDb';
+import { createSqliteDb, type AppDb } from './db';
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -45,10 +45,9 @@ function verifyPassword(password: string, stored: string): boolean {
   return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
 }
 
-function createTestDb(): DatabaseSync {
-  const db = new DatabaseSync(':memory:');
-  db.exec(`
-    PRAGMA foreign_keys = ON;
+async function createTestDb(): Promise<AppDb> {
+  const db = createSqliteDb(':memory:');
+  await db.exec(`
     CREATE TABLE users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -76,7 +75,7 @@ function createTestDb(): DatabaseSync {
       FOREIGN KEY(requester_user_id) REFERENCES users(id)
     );
   `);
-  initBloodBankTables(db);
+  await initBloodBankTables(db);
   return db;
 }
 
@@ -119,13 +118,13 @@ test('2. Password hashing and verification work securely with unique salts', () 
   assert.equal(verifyPassword('WrongPassword!', h1), false);
 });
 
-test('3. Registration starts with 0 rows seeded, initializes 8 unconfirmed groups, and rejects duplicate license/email', () => {
-  const db = createTestDb();
-  const initialCount = (db.prepare('SELECT COUNT(*) as c FROM blood_banks').get() as { c: number }).c;
+test('3. Registration starts with 0 rows seeded, initializes 8 unconfirmed groups, and rejects duplicate license/email', async () => {
+  const db = await createTestDb();
+  const initialCount = (await db.get<{ c: number }>('SELECT COUNT(*) as c FROM blood_banks'))!.c;
   assert.equal(initialCount, 0);
 
   const nowIso = '2026-12-17T10:00:00.000Z';
-  const r1 = registerBloodBankAtomically(db, {
+  const r1 = await registerBloodBankAtomically(db, {
     name: VALID_REG_INPUT.name,
     registrationNumber: 'ka/bb/2026-001',
     authorizedPerson: VALID_REG_INPUT.authorized_person,
@@ -144,13 +143,13 @@ test('3. Registration starts with 0 rows seeded, initializes 8 unconfirmed group
   assert.equal(r1.ok, true);
   if (!r1.ok) return;
 
-  const inv = getBankInventory(db, r1.bloodBankId, new Date(nowIso));
+  const inv = await getBankInventory(db, r1.bloodBankId, new Date(nowIso));
   assert.equal(inv.length, 8);
   assert.equal(inv.every((row) => row.available_units === 0 && row.last_updated === null), true);
   assert.equal(inv.every((row) => row.display_state === 'unconfirmed'), true);
 
   // Duplicate normalized license number
-  const dupReg = registerBloodBankAtomically(db, {
+  const dupReg = await registerBloodBankAtomically(db, {
     name: 'Other Bank',
     registrationNumber: 'KA/BB/2026-001',
     authorizedPerson: 'Dr. Roy',
@@ -169,7 +168,7 @@ test('3. Registration starts with 0 rows seeded, initializes 8 unconfirmed group
   assert.deepEqual(dupReg, { ok: false, reason: 'duplicate_registration_number' });
 
   // Duplicate normalized email
-  const dupEmail = registerBloodBankAtomically(db, {
+  const dupEmail = await registerBloodBankAtomically(db, {
     name: 'Other Bank',
     registrationNumber: 'KA/BB/2026-002',
     authorizedPerson: 'Dr. Roy',
@@ -188,19 +187,19 @@ test('3. Registration starts with 0 rows seeded, initializes 8 unconfirmed group
   assert.deepEqual(dupEmail, { ok: false, reason: 'duplicate_email' });
 });
 
-test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/suspend controls visibility', () => {
-  const db = createTestDb();
+test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/suspend controls visibility', async () => {
+  const db = await createTestDb();
   const nowIso = '2026-12-17T10:00:00.000Z';
 
-  assert.equal(getClaimedAdmin(db), null);
-  const first = bootstrapAdminAtomically(db, {
+  assert.equal(await getClaimedAdmin(db), null);
+  const first = await bootstrapAdminAtomically(db, {
     name: 'Primary Admin',
     email: 'admin@example.org',
     passwordHash: hashPassword('AdminSecret123!'),
     nowIso,
   });
   assert.equal(first.ok, true);
-  const second = bootstrapAdminAtomically(db, {
+  const second = await bootstrapAdminAtomically(db, {
     name: 'Second Admin',
     email: 'admin2@example.org',
     passwordHash: hashPassword('AdminSecret456!'),
@@ -208,7 +207,7 @@ test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/
   });
   assert.deepEqual(second, { ok: false, reason: 'already_claimed' });
 
-  const reg = registerBloodBankAtomically(db, {
+  const reg = await registerBloodBankAtomically(db, {
     name: VALID_REG_INPUT.name,
     registrationNumber: VALID_REG_INPUT.registration_number,
     authorizedPerson: VALID_REG_INPUT.authorized_person,
@@ -229,10 +228,10 @@ test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/
 
   // Pending bank is NOT publicly visible and cannot receive requests or edit inventory
   assert.equal(isPubliclyVisibleBloodBank('pending', 'active'), false);
-  assert.equal(getPublicBloodBankById(db, reg.bloodBankId), null);
-  assert.equal(searchVerifiedBloodBanks(db, {}).length, 0);
+  assert.equal(await getPublicBloodBankById(db, reg.bloodBankId), null);
+  assert.equal((await searchVerifiedBloodBanks(db, {})).length, 0);
 
-  const pendingEdit = updateBloodBankInventoryAtomically(db, {
+  const pendingEdit = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'O+',
     action: 'add',
@@ -245,7 +244,7 @@ test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/
   if (!pendingEdit.ok) assert.equal(pendingEdit.code, 403);
 
   // Reject keeps it hidden
-  const rejected = reviewBloodBankAtomically(db, {
+  const rejected = await reviewBloodBankAtomically(db, {
     bloodBankId: reg.bloodBankId,
     decision: 'reject',
     reviewNote: 'Missing license verification',
@@ -253,10 +252,10 @@ test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/
     nowIso,
   });
   assert.equal(rejected.ok, true);
-  assert.equal(getPublicBloodBankById(db, reg.bloodBankId), null);
+  assert.equal(await getPublicBloodBankById(db, reg.bloodBankId), null);
 
   // Approve makes it visible and omits private fields
-  const approved = reviewBloodBankAtomically(db, {
+  const approved = await reviewBloodBankAtomically(db, {
     bloodBankId: reg.bloodBankId,
     decision: 'approve',
     reviewNote: 'Verified license',
@@ -264,7 +263,7 @@ test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/
     nowIso,
   });
   assert.equal(approved.ok, true);
-  const pub = getPublicBloodBankById(db, reg.bloodBankId);
+  const pub = await getPublicBloodBankById(db, reg.bloodBankId);
   assert.ok(pub);
   assert.equal(pub.name, VALID_REG_INPUT.name);
   assert.equal('password_hash' in pub, false);
@@ -272,15 +271,15 @@ test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/
   assert.equal('authorized_person' in pub, false);
 
   // Suspend hides it again and blocks inventory edits
-  reviewBloodBankAtomically(db, {
+  await reviewBloodBankAtomically(db, {
     bloodBankId: reg.bloodBankId,
     decision: 'suspend',
     reviewNote: 'Audit hold',
     adminLabel: 'Primary Admin',
     nowIso,
   });
-  assert.equal(getPublicBloodBankById(db, reg.bloodBankId), null);
-  const suspendedEdit = updateBloodBankInventoryAtomically(db, {
+  assert.equal(await getPublicBloodBankById(db, reg.bloodBankId), null);
+  const suspendedEdit = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'O+',
     action: 'add',
@@ -292,26 +291,26 @@ test('4. Admin first-run bootstrap is atomic and one-time; admin approve/reject/
   assert.equal(suspendedEdit.ok, false);
 
   // Reactivate restores visibility
-  reviewBloodBankAtomically(db, {
+  await reviewBloodBankAtomically(db, {
     bloodBankId: reg.bloodBankId,
     decision: 'reactivate',
     reviewNote: '',
     adminLabel: 'Primary Admin',
     nowIso,
   });
-  assert.ok(getPublicBloodBankById(db, reg.bloodBankId));
+  assert.ok(await getPublicBloodBankById(db, reg.bloodBankId));
 });
 
-test('5. Inventory add, update, donation, issue, status, and negative/expired/unavailable guards', () => {
+test('5. Inventory add, update, donation, issue, status, and negative/expired/unavailable guards', async () => {
   assert.equal(validateInventoryUpdate({ blood_group: 'O+', action: 'add', units: 0 }).valid, false);
   assert.equal(validateInventoryUpdate({ blood_group: 'O+', action: 'update', units: -1 }).valid, false);
   assert.equal(validateInventoryUpdate({ blood_group: 'O+', action: 'update', units: 0 }).valid, true);
   assert.equal(validateInventoryUpdate({ blood_group: 'O+', action: 'status' }).valid, false);
 
-  const db = createTestDb();
+  const db = await createTestDb();
   const nowIso = '2026-12-17T10:00:00.000Z';
   const today = '2026-12-17';
-  const reg = registerBloodBankAtomically(db, {
+  const reg = await registerBloodBankAtomically(db, {
     ...VALID_REG_INPUT,
     registrationNumber: VALID_REG_INPUT.registration_number,
     authorizedPerson: VALID_REG_INPUT.authorized_person,
@@ -321,7 +320,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
   });
   assert.equal(reg.ok, true);
   if (!reg.ok) return;
-  reviewBloodBankAtomically(db, {
+  await reviewBloodBankAtomically(db, {
     bloodBankId: reg.bloodBankId,
     decision: 'approve',
     reviewNote: '',
@@ -329,7 +328,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
     nowIso,
   });
 
-  const added = updateBloodBankInventoryAtomically(db, {
+  const added = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'A+',
     action: 'add',
@@ -343,7 +342,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
   });
   assert.equal(added.ok && added.row.available_units, 5);
 
-  const donated = updateBloodBankInventoryAtomically(db, {
+  const donated = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'A+',
     action: 'donation',
@@ -356,7 +355,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
   assert.equal(donated.ok && donated.row.available_units, 7);
 
   // Over-issue is blocked (no negative stock)
-  const overIssue = updateBloodBankInventoryAtomically(db, {
+  const overIssue = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'A+',
     action: 'issue',
@@ -368,7 +367,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
   });
   assert.equal(overIssue.ok, false);
 
-  const issued = updateBloodBankInventoryAtomically(db, {
+  const issued = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'A+',
     action: 'issue',
@@ -381,7 +380,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
   assert.equal(issued.ok && issued.row.available_units, 4);
 
   // Temporarily unavailable makes effective stock 0 and blocks manual issue
-  const paused = updateBloodBankInventoryAtomically(db, {
+  const paused = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'A+',
     action: 'status',
@@ -392,7 +391,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
     todayDate: today,
   });
   assert.equal(paused.ok && paused.row.effective_available_units, 0);
-  const issueWhilePaused = updateBloodBankInventoryAtomically(db, {
+  const issueWhilePaused = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'A+',
     action: 'issue',
@@ -405,7 +404,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
   assert.equal(issueWhilePaused.ok, false);
 
   // Exact count update + expired stock excluded from effective units
-  const expired = updateBloodBankInventoryAtomically(db, {
+  const expired = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'B-',
     action: 'update',
@@ -423,7 +422,7 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
     assert.equal(expired.row.effective_available_units, 0);
     assert.equal(expired.row.display_state, 'expired');
   }
-  const issueExpired = updateBloodBankInventoryAtomically(db, {
+  const issueExpired = await updateBloodBankInventoryAtomically(db, {
     bloodBankId: reg.bloodBankId,
     bloodGroup: 'B-',
     action: 'issue',
@@ -436,19 +435,19 @@ test('5. Inventory add, update, donation, issue, status, and negative/expired/un
   assert.equal(issueExpired.ok, false);
 
   const histCount = (
-    db
-      .prepare('SELECT COUNT(*) as c FROM inventory_history WHERE blood_bank_id = ?')
-      .get(reg.bloodBankId) as { c: number }
-  ).c;
+    await db.get<{ c: number }>('SELECT COUNT(*) as c FROM inventory_history WHERE blood_bank_id = ?', [
+      reg.bloodBankId,
+    ])
+  )!.c;
   assert.equal(histCount, 5);
 });
 
-test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, and two independent banks', () => {
-  const db = createTestDb();
+test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, and two independent banks', async () => {
+  const db = await createTestDb();
   const nowIso = '2026-12-17T10:00:00.000Z';
   const now = new Date(nowIso);
 
-  const b1 = registerBloodBankAtomically(db, {
+  const b1 = await registerBloodBankAtomically(db, {
     ...VALID_REG_INPUT,
     name: 'Bengaluru North Bank',
     registrationNumber: 'KA/BB/101',
@@ -462,7 +461,7 @@ test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, a
     passwordHash: hashPassword('StrongPassword123!'),
     nowIso,
   });
-  const b2 = registerBloodBankAtomically(db, {
+  const b2 = await registerBloodBankAtomically(db, {
     ...VALID_REG_INPUT,
     name: 'Mysuru Central Bank',
     registrationNumber: 'KA/BB/102',
@@ -479,14 +478,14 @@ test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, a
   assert.equal(b1.ok && b2.ok, true);
   if (!b1.ok || !b2.ok) return;
 
-  reviewBloodBankAtomically(db, {
+  await reviewBloodBankAtomically(db, {
     bloodBankId: b1.bloodBankId,
     decision: 'approve',
     reviewNote: '',
     adminLabel: 'Admin',
     nowIso,
   });
-  reviewBloodBankAtomically(db, {
+  await reviewBloodBankAtomically(db, {
     bloodBankId: b2.bloodBankId,
     decision: 'approve',
     reviewNote: '',
@@ -495,7 +494,7 @@ test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, a
   });
 
   // Independent inventories: Bank 1 has O-, Bank 2 has O+
-  updateBloodBankInventoryAtomically(db, {
+  await updateBloodBankInventoryAtomically(db, {
     bloodBankId: b1.bloodBankId,
     bloodGroup: 'O-',
     action: 'add',
@@ -504,7 +503,7 @@ test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, a
     updatedBy: 'Dr. A',
     nowIso,
   });
-  updateBloodBankInventoryAtomically(db, {
+  await updateBloodBankInventoryAtomically(db, {
     bloodBankId: b2.bloodBankId,
     bloodGroup: 'O+',
     action: 'add',
@@ -515,18 +514,18 @@ test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, a
   });
 
   // Exact blood group match only (searching O+ does NOT return O- only bank)
-  const oPlus = searchVerifiedBloodBanks(db, { bloodGroup: 'O+', availableOnly: true, now });
+  const oPlus = await searchVerifiedBloodBanks(db, { bloodGroup: 'O+', availableOnly: true, now });
   assert.equal(oPlus.length, 1);
   assert.equal(oPlus[0].id, b2.bloodBankId);
 
   // City & PIN filters
-  assert.equal(searchVerifiedBloodBanks(db, { city: 'bengaluru', now }).length, 1);
-  assert.equal(searchVerifiedBloodBanks(db, { pincode: '570001', now }).length, 1);
+  assert.equal((await searchVerifiedBloodBanks(db, { city: 'bengaluru', now })).length, 1);
+  assert.equal((await searchVerifiedBloodBanks(db, { pincode: '570001', now })).length, 1);
 
   // Haversine nearby search (Bengaluru <-> Mysuru is ~128 km)
   const dist = calculateDistanceKm(12.9716, 77.5946, 12.2958, 76.6394);
   assert.ok(dist > 110 && dist < 145);
-  const within25 = searchVerifiedBloodBanks(db, {
+  const within25 = await searchVerifiedBloodBanks(db, {
     latitude: 12.9716,
     longitude: 77.5946,
     radiusKm: 25,
@@ -535,7 +534,7 @@ test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, a
   assert.equal(within25.length, 1);
   assert.equal(within25[0].id, b1.bloodBankId);
 
-  const within200 = searchVerifiedBloodBanks(db, {
+  const within200 = await searchVerifiedBloodBanks(db, {
     latitude: 12.9716,
     longitude: 77.5946,
     radiusKm: 200,
@@ -545,7 +544,7 @@ test('6. Search by exact blood group, city, PIN code, nearby Haversine radius, a
   assert.equal(within200[0].id, b1.bloodBankId);
 });
 
-test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/release, and cross-bank isolation', () => {
+test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/release, and cross-bank isolation', async () => {
   assert.equal(
     validateBloodBankRequestInput({
       blood_bank_id: 1,
@@ -559,11 +558,11 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     true
   );
 
-  const db = createTestDb();
+  const db = await createTestDb();
   const nowIso = '2026-12-17T10:00:00.000Z';
   const today = '2026-12-17';
 
-  const b1 = registerBloodBankAtomically(db, {
+  const b1 = await registerBloodBankAtomically(db, {
     ...VALID_REG_INPUT,
     registrationNumber: 'KA/BB/201',
     authorizedPerson: 'Dr. One',
@@ -572,7 +571,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     passwordHash: hashPassword('StrongPassword123!'),
     nowIso,
   });
-  const b2 = registerBloodBankAtomically(db, {
+  const b2 = await registerBloodBankAtomically(db, {
     ...VALID_REG_INPUT,
     name: 'Second Bank',
     registrationNumber: 'KA/BB/202',
@@ -585,14 +584,14 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   assert.equal(b1.ok && b2.ok, true);
   if (!b1.ok || !b2.ok) return;
 
-  reviewBloodBankAtomically(db, {
+  await reviewBloodBankAtomically(db, {
     bloodBankId: b1.bloodBankId,
     decision: 'approve',
     reviewNote: '',
     adminLabel: 'Admin',
     nowIso,
   });
-  reviewBloodBankAtomically(db, {
+  await reviewBloodBankAtomically(db, {
     bloodBankId: b2.bloodBankId,
     decision: 'approve',
     reviewNote: '',
@@ -600,7 +599,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     nowIso,
   });
 
-  updateBloodBankInventoryAtomically(db, {
+  await updateBloodBankInventoryAtomically(db, {
     bloodBankId: b1.bloodBankId,
     bloodGroup: 'O+',
     action: 'add',
@@ -613,20 +612,18 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     todayDate: today,
   });
 
-  const urRes = db
-    .prepare(
-      `INSERT INTO urgent_requests (
-         requester_user_id, patient_name, patient_blood_group, blood_component,
-         units_required, hospital_name, hospital_address, city,
-         contact_person_name, contact_phone, required_datetime, urgency_level,
-         additional_info, status, created_at
-       ) VALUES (NULL, 'Kiran', 'O+', 'Whole Blood', 2, 'City Hospital', '1 Road', 'Bengaluru', 'Ravi', '9876543210', '2026-12-17T16:00', 'Critical', '', 'Pending', ?)`
-    )
-    .run(nowIso);
-  const urgentId = Number(urRes.lastInsertRowid);
+  const urgentId = await db.insert(
+    `INSERT INTO urgent_requests (
+       requester_user_id, patient_name, patient_blood_group, blood_component,
+       units_required, hospital_name, hospital_address, city,
+       contact_person_name, contact_phone, required_datetime, urgency_level,
+       additional_info, status, created_at
+     ) VALUES (NULL, 'Kiran', 'O+', 'Whole Blood', 2, 'City Hospital', '1 Road', 'Bengaluru', 'Ravi', '9876543210', '2026-12-17T16:00', 'Critical', '', 'Pending', ?)`,
+    [nowIso]
+  );
 
   // Urgent match returns Bank 1 (exact O+)
-  const matches = findMatchingBloodBanksForUrgentRequest(db, {
+  const matches = await findMatchingBloodBanksForUrgentRequest(db, {
     urgentRequestId: urgentId,
     bloodGroup: 'O+',
     city: 'Bengaluru',
@@ -636,7 +633,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   assert.equal(matches[0].id, b1.bloodBankId);
 
   // Submit request -> does NOT deduct inventory
-  const req1 = createBloodBankRequestAtomically(db, {
+  const req1 = await createBloodBankRequestAtomically(db, {
     bloodBankId: b1.bloodBankId,
     urgentRequestId: urgentId,
     patientId: null,
@@ -654,14 +651,14 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   assert.equal(req1.ok, true);
   if (!req1.ok) return;
 
-  const afterSubmit = getBankInventory(db, b1.bloodBankId, new Date(nowIso)).find(
+  const afterSubmit = (await getBankInventory(db, b1.bloodBankId, new Date(nowIso))).find(
     (r) => r.blood_group === 'O+'
   );
   assert.equal(afterSubmit?.available_units, 5);
   assert.equal(afterSubmit?.reserved_units, 0);
 
   // Duplicate active request for same urgent request + bank blocked
-  const dupReq = createBloodBankRequestAtomically(db, {
+  const dupReq = await createBloodBankRequestAtomically(db, {
     bloodBankId: b1.bloodBankId,
     urgentRequestId: urgentId,
     patientId: null,
@@ -679,7 +676,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   assert.equal(dupReq.ok, false);
 
   // Cross-bank access prevented: Bank 2 cannot approve Bank 1's request
-  const crossAttempt = processBloodBankRequestActionAtomically(db, {
+  const crossAttempt = await processBloodBankRequestActionAtomically(db, {
     bloodBankId: b2.bloodBankId,
     requestId: req1.requestId,
     action: 'approve_reserve',
@@ -692,7 +689,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   if (!crossAttempt.ok) assert.equal(crossAttempt.code, 404);
 
   // Approve & reserve -> available 3, reserved 2
-  const reserved = processBloodBankRequestActionAtomically(db, {
+  const reserved = await processBloodBankRequestActionAtomically(db, {
     bloodBankId: b1.bloodBankId,
     requestId: req1.requestId,
     action: 'approve_reserve',
@@ -702,14 +699,14 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     todayDate: today,
   });
   assert.equal(reserved.ok && reserved.requestStatus, 'approved');
-  const afterReserve = getBankInventory(db, b1.bloodBankId, new Date(nowIso)).find(
+  const afterReserve = (await getBankInventory(db, b1.bloodBankId, new Date(nowIso))).find(
     (r) => r.blood_group === 'O+'
   );
   assert.equal(afterReserve?.available_units, 3);
   assert.equal(afterReserve?.reserved_units, 2);
 
   // Cancel reservation releases units back to 5 available, 0 reserved
-  const released = processBloodBankRequestActionAtomically(db, {
+  const released = await processBloodBankRequestActionAtomically(db, {
     bloodBankId: b1.bloodBankId,
     requestId: req1.requestId,
     action: 'cancel_reservation',
@@ -719,14 +716,14 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     todayDate: today,
   });
   assert.equal(released.ok && released.requestStatus, 'cancelled');
-  const afterRelease = getBankInventory(db, b1.bloodBankId, new Date(nowIso)).find(
+  const afterRelease = (await getBankInventory(db, b1.bloodBankId, new Date(nowIso))).find(
     (r) => r.blood_group === 'O+'
   );
   assert.equal(afterRelease?.available_units, 5);
   assert.equal(afterRelease?.reserved_units, 0);
 
   // New request -> approve_reserve -> issue_complete -> available 3, reserved 0
-  const req2 = createBloodBankRequestAtomically(db, {
+  const req2 = await createBloodBankRequestAtomically(db, {
     bloodBankId: b1.bloodBankId,
     urgentRequestId: null,
     patientId: null,
@@ -744,7 +741,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   assert.equal(req2.ok, true);
   if (!req2.ok) return;
 
-  processBloodBankRequestActionAtomically(db, {
+  await processBloodBankRequestActionAtomically(db, {
     bloodBankId: b1.bloodBankId,
     requestId: req2.requestId,
     action: 'approve_reserve',
@@ -755,7 +752,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   });
 
   // Cannot issue while status is temporarily_unavailable
-  updateBloodBankInventoryAtomically(db, {
+  await updateBloodBankInventoryAtomically(db, {
     bloodBankId: b1.bloodBankId,
     bloodGroup: 'O+',
     action: 'status',
@@ -765,7 +762,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     nowIso,
     todayDate: today,
   });
-  const blockedIssue = processBloodBankRequestActionAtomically(db, {
+  const blockedIssue = await processBloodBankRequestActionAtomically(db, {
     bloodBankId: b1.bloodBankId,
     requestId: req2.requestId,
     action: 'issue_complete',
@@ -776,7 +773,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   });
   assert.equal(blockedIssue.ok, false);
 
-  updateBloodBankInventoryAtomically(db, {
+  await updateBloodBankInventoryAtomically(db, {
     bloodBankId: b1.bloodBankId,
     bloodGroup: 'O+',
     action: 'status',
@@ -787,7 +784,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     todayDate: today,
   });
 
-  const issued = processBloodBankRequestActionAtomically(db, {
+  const issued = await processBloodBankRequestActionAtomically(db, {
     bloodBankId: b1.bloodBankId,
     requestId: req2.requestId,
     action: 'issue_complete',
@@ -797,14 +794,14 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
     todayDate: today,
   });
   assert.equal(issued.ok && issued.requestStatus, 'completed');
-  const afterIssue = getBankInventory(db, b1.bloodBankId, new Date(nowIso)).find(
+  const afterIssue = (await getBankInventory(db, b1.bloodBankId, new Date(nowIso))).find(
     (r) => r.blood_group === 'O+'
   );
   assert.equal(afterIssue?.available_units, 3);
   assert.equal(afterIssue?.reserved_units, 0);
 
   // Reject leaves stock unchanged
-  const req3 = createBloodBankRequestAtomically(db, {
+  const req3 = await createBloodBankRequestAtomically(db, {
     bloodBankId: b1.bloodBankId,
     urgentRequestId: null,
     patientId: null,
@@ -821,7 +818,7 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   });
   assert.equal(req3.ok, true);
   if (!req3.ok) return;
-  const rejected = processBloodBankRequestActionAtomically(db, {
+  const rejected = await processBloodBankRequestActionAtomically(db, {
     bloodBankId: b1.bloodBankId,
     requestId: req3.requestId,
     action: 'reject',
@@ -832,13 +829,14 @@ test('7. Request workflow: zero auto-deduction, reserve, reject, issue, cancel/r
   });
   assert.equal(rejected.ok && rejected.requestStatus, 'rejected');
   assert.equal(
-    getBankInventory(db, b1.bloodBankId, new Date(nowIso)).find((r) => r.blood_group === 'O+')
-      ?.available_units,
+    (await getBankInventory(db, b1.bloodBankId, new Date(nowIso))).find(
+      (r) => r.blood_group === 'O+'
+    )?.available_units,
     3
   );
 });
 
-test('8. Freshness, expiry, directions URL, tel sanitization, and isolated push payload', () => {
+test('8. Freshness, expiry, directions URL, tel sanitization, and isolated push payload', async () => {
   const now = new Date('2026-12-17T12:00:00.000Z');
   assert.equal(getInventoryFreshness(null, now).state, 'unconfirmed');
   assert.equal(getInventoryFreshness('2026-12-17T10:00:00.000Z', now).state, 'recent');
@@ -887,8 +885,8 @@ test('8. Freshness, expiry, directions URL, tel sanitization, and isolated push 
   assert.equal(push.body.includes('Mercy Hospital'), true);
 
   // Blood bank FCM token upsert enforces 20-token cap per bank
-  const db = createTestDb();
-  const reg = registerBloodBankAtomically(db, {
+  const db = await createTestDb();
+  const reg = await registerBloodBankAtomically(db, {
     ...VALID_REG_INPUT,
     registrationNumber: 'KA/BB/301',
     authorizedPerson: 'Dr. Push',
@@ -900,7 +898,7 @@ test('8. Freshness, expiry, directions URL, tel sanitization, and isolated push 
   assert.equal(reg.ok, true);
   if (!reg.ok) return;
   for (let i = 0; i < 25; i += 1) {
-    upsertBloodBankFcmToken(
+    await upsertBloodBankFcmToken(
       db,
       reg.bloodBankId,
       `token_${String(i).padStart(40, '0')}`,
@@ -909,9 +907,9 @@ test('8. Freshness, expiry, directions URL, tel sanitization, and isolated push 
     );
   }
   const tokenCount = (
-    db
-      .prepare('SELECT COUNT(*) as c FROM blood_bank_fcm_tokens WHERE blood_bank_id = ?')
-      .get(reg.bloodBankId) as { c: number }
-  ).c;
+    await db.get<{ c: number }>('SELECT COUNT(*) as c FROM blood_bank_fcm_tokens WHERE blood_bank_id = ?', [
+      reg.bloodBankId,
+    ])
+  )!.c;
   assert.equal(tokenCount, 20);
 });

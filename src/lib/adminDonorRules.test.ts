@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { initBloodBankTables } from './bloodBankDb';
 import {
   initDonorAccountMigrations,
@@ -16,6 +15,7 @@ import {
 import { validateAdminDonorInput, type AdminDonorFormInput } from './adminDonorRules';
 import { shouldNotifyDonor } from './pushRules';
 import { registerDonorAtomically } from './donorDb';
+import { createSqliteDb, type AppDb } from './db';
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -30,9 +30,9 @@ function verifyPassword(password: string, stored: string): boolean {
   return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
 }
 
-function createLegacyTestDb(): DatabaseSync {
-  const db = new DatabaseSync(':memory:');
-  db.exec(`
+async function createLegacyTestDb(): Promise<AppDb> {
+  const db = createSqliteDb(':memory:');
+  await db.exec(`
     CREATE TABLE users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -93,50 +93,52 @@ function createLegacyTestDb(): DatabaseSync {
     );
   `);
 
-  db.prepare('INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)').run(
+  await db.run('INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)', [
     'Vikas Sharma',
     'vikas.donor@example.org',
     hashPassword('DonorDemo123!'),
-    'donor'
+    'donor',
+  ]);
+  await db.run(
+    'INSERT INTO donors (user_id, blood_group, city, phone, availability, can_donate_platelets) VALUES (?, ?, ?, ?, ?, ?)',
+    [1, 'A+', 'Bengaluru', '+91 98450 11201', 'Available', 1]
   );
-  db.prepare(
-    'INSERT INTO donors (user_id, blood_group, city, phone, availability, can_donate_platelets) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(1, 'A+', 'Bengaluru', '+91 98450 11201', 'Available', 1);
 
-  db.prepare('INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)').run(
+  await db.run('INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)', [
     'Ananya Verma',
     'ananya.searcher@example.org',
     hashPassword('SearcherDemo123!'),
-    'searcher'
-  );
+    'searcher',
+  ]);
 
-  db.prepare(
+  await db.run(
     `INSERT INTO urgent_requests (
        requester_user_id, patient_name, patient_blood_group, blood_component,
        units_required, hospital_name, hospital_address, city,
        contact_person_name, contact_phone, required_datetime, urgency_level,
        additional_info, status, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    2,
-    'Test Patient',
-    'O+',
-    'Whole Blood',
-    2,
-    'City Hospital',
-    '1 Main Rd',
-    'Bengaluru',
-    'Dr. Rao',
-    '+91 80 5550 1000',
-    '2026-12-17T12:00',
-    'Critical',
-    '',
-    'Pending',
-    '2026-12-17T10:00:00.000Z'
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      2,
+      'Test Patient',
+      'O+',
+      'Whole Blood',
+      2,
+      'City Hospital',
+      '1 Main Rd',
+      'Bengaluru',
+      'Dr. Rao',
+      '+91 80 5550 1000',
+      '2026-12-17T12:00',
+      'Critical',
+      '',
+      'Pending',
+      '2026-12-17T10:00:00.000Z',
+    ]
   );
 
-  initDonorAccountMigrations(db);
-  initBloodBankTables(db);
+  await initDonorAccountMigrations(db);
+  await initBloodBankTables(db);
   return db;
 }
 
@@ -236,20 +238,20 @@ test('validateAdminDonorInput allows optional blank legacy fields & blank passwo
   assert.equal(badAge.valid, false);
 });
 
-test('initDonorAccountMigrations is idempotent and preserves existing rows', () => {
-  const db = createLegacyTestDb();
-  initDonorAccountMigrations(db);
-  initDonorAccountMigrations(db);
+test('initDonorAccountMigrations is idempotent and preserves existing rows', async () => {
+  const db = await createLegacyTestDb();
+  await initDonorAccountMigrations(db);
+  await initDonorAccountMigrations(db);
 
-  assert.equal(isUserAccountActive(db, 1), true);
-  assert.equal(isUserAccountActive(db, 2), true);
-  assert.equal(isUserAccountActive(db, 999), false);
+  assert.equal(await isUserAccountActive(db, 1), true);
+  assert.equal(await isUserAccountActive(db, 2), true);
+  assert.equal(await isUserAccountActive(db, 999), false);
 
-  const summary = getAdminDonorSummary(db);
+  const summary = await getAdminDonorSummary(db);
   assert.deepEqual(summary, { total: 1, active: 1, available: 1, deactivated: 0 });
 
   // Existing self-signup donor helper still works on migrated schema
-  const selfRes = registerDonorAtomically(db, {
+  const selfRes = await registerDonorAtomically(db, {
     name: 'Self Donor',
     email: 'self.donor@example.org',
     passwordHash: hashPassword('SelfPass123!'),
@@ -263,22 +265,23 @@ test('initDonorAccountMigrations is idempotent and preserves existing rows', () 
     nowIso: '2026-12-17T10:05:00.000Z',
   });
   assert.equal(selfRes.ok, true);
-  assert.equal(getAdminDonorSummary(db).total, 2);
+  assert.equal((await getAdminDonorSummary(db)).total, 2);
 });
 
-test('createDonorByAdminAtomically creates hashed user, donor row, activity log, and rejects duplicates', () => {
-  const db = createLegacyTestDb();
+test('createDonorByAdminAtomically creates hashed user, donor row, activity log, and rejects duplicates', async () => {
+  const db = await createLegacyTestDb();
   const parsed = validateAdminDonorInput(VALID_INPUT, 'create', TODAY);
   assert.ok(parsed.valid && parsed.normalized);
 
   const pwHash = hashPassword(parsed.normalized.password);
-  const created = createDonorByAdminAtomically(db, {
+  const created = await createDonorByAdminAtomically(db, {
     data: parsed.normalized,
     passwordHash: pwHash,
     actorLabel: 'Primary Admin',
     nowIso: '2026-12-17T10:10:00.000Z',
   });
   assert.equal(created.ok, true);
+  if (!created.ok) return;
   assert.equal(created.donor.name, 'Kavya Reddy');
   assert.equal(created.donor.email, 'kavya.reddy@example.org');
   assert.equal(created.donor.account_status, 'active');
@@ -286,20 +289,18 @@ test('createDonorByAdminAtomically creates hashed user, donor row, activity log,
   assert.equal('password' in (created.donor as unknown as Record<string, unknown>), false);
   assert.equal('fcm_token' in (created.donor as unknown as Record<string, unknown>), false);
 
-  const userRow = db
-    .prepare('SELECT role, password, account_status FROM users WHERE id = ?')
-    .get(created.donor.user_id) as unknown as {
+  const userRow = (await db.get<{
     role: string;
     password: string;
     account_status: string;
-  };
+  }>('SELECT role, password, account_status FROM users WHERE id = ?', [created.donor.user_id]))!;
   assert.equal(userRow.role, 'donor');
   assert.equal(userRow.account_status, 'active');
   assert.notEqual(userRow.password, parsed.normalized.password);
   assert.equal(verifyPassword(parsed.normalized.password, userRow.password), true);
 
   // Duplicate against newly created donor (case-insensitive)
-  const dup1 = createDonorByAdminAtomically(db, {
+  const dup1 = await createDonorByAdminAtomically(db, {
     data: { ...parsed.normalized, email: 'kavya.reddy@example.org' },
     passwordHash: hashPassword('AnotherPass123!'),
     actorLabel: 'Primary Admin',
@@ -309,7 +310,7 @@ test('createDonorByAdminAtomically creates hashed user, donor row, activity log,
   if (!dup1.ok) assert.equal(dup1.code, 409);
 
   // Duplicate against existing searcher email
-  const dup2 = createDonorByAdminAtomically(db, {
+  const dup2 = await createDonorByAdminAtomically(db, {
     data: { ...parsed.normalized, email: 'ananya.searcher@example.org' },
     passwordHash: hashPassword('AnotherPass123!'),
     actorLabel: 'Primary Admin',
@@ -318,29 +319,30 @@ test('createDonorByAdminAtomically creates hashed user, donor row, activity log,
   assert.equal(dup2.ok, false);
   if (!dup2.ok) assert.equal(dup2.code, 409);
 
-  const activity = db
-    .prepare('SELECT action, actor_label, details FROM blood_bank_activity_logs')
-    .all() as unknown as Array<{ action: string; actor_label: string; details: string }>;
+  const activity = await db.all<{ action: string; actor_label: string; details: string }>(
+    'SELECT action, actor_label, details FROM blood_bank_activity_logs'
+  );
   assert.equal(activity.length, 1);
   assert.equal(activity[0].action, 'admin_donor_created');
   assert.equal(activity[0].details.includes(parsed.normalized.password), false);
 });
 
-test('updateDonorByAdminAtomically updates profile, preserves/changes password, and rejects searchers & duplicates', () => {
-  const db = createLegacyTestDb();
+test('updateDonorByAdminAtomically updates profile, preserves/changes password, and rejects searchers & duplicates', async () => {
+  const db = await createLegacyTestDb();
   const parsed = validateAdminDonorInput(VALID_INPUT, 'create', TODAY);
   assert.ok(parsed.valid && parsed.normalized);
 
-  const created = createDonorByAdminAtomically(db, {
+  const created = await createDonorByAdminAtomically(db, {
     data: parsed.normalized,
     passwordHash: hashPassword('InitialPass1!'),
     actorLabel: 'Admin',
     nowIso: '2026-12-17T10:00:00.000Z',
   });
   assert.equal(created.ok, true);
+  if (!created.ok) return;
 
   // Update city without changing password
-  const updated = updateDonorByAdminAtomically(db, {
+  const updated = await updateDonorByAdminAtomically(db, {
     donorId: created.donor.id,
     data: { ...parsed.normalized, city: 'Mysuru', availability: 'Unavailable' },
     passwordHash: null,
@@ -348,16 +350,17 @@ test('updateDonorByAdminAtomically updates profile, preserves/changes password, 
     nowIso: '2026-12-17T10:15:00.000Z',
   });
   assert.equal(updated.ok, true);
+  if (!updated.ok) return;
   assert.equal(updated.donor.city, 'Mysuru');
   assert.equal(updated.donor.availability, 'Unavailable');
 
-  const pwRow1 = db
-    .prepare('SELECT password FROM users WHERE id = ?')
-    .get(created.donor.user_id) as unknown as { password: string };
+  const pwRow1 = (await db.get<{ password: string }>('SELECT password FROM users WHERE id = ?', [
+    created.donor.user_id,
+  ]))!;
   assert.equal(verifyPassword('InitialPass1!', pwRow1.password), true);
 
   // Update with new password
-  const updatedPw = updateDonorByAdminAtomically(db, {
+  const updatedPw = await updateDonorByAdminAtomically(db, {
     donorId: created.donor.id,
     data: parsed.normalized,
     passwordHash: hashPassword('RotatedPass9!'),
@@ -365,14 +368,14 @@ test('updateDonorByAdminAtomically updates profile, preserves/changes password, 
     nowIso: '2026-12-17T10:16:00.000Z',
   });
   assert.equal(updatedPw.ok, true);
-  const pwRow2 = db
-    .prepare('SELECT password FROM users WHERE id = ?')
-    .get(created.donor.user_id) as unknown as { password: string };
+  const pwRow2 = (await db.get<{ password: string }>('SELECT password FROM users WHERE id = ?', [
+    created.donor.user_id,
+  ]))!;
   assert.equal(verifyPassword('RotatedPass9!', pwRow2.password), true);
   assert.equal(verifyPassword('InitialPass1!', pwRow2.password), false);
 
   // Duplicate email collision on update
-  const dup = updateDonorByAdminAtomically(db, {
+  const dup = await updateDonorByAdminAtomically(db, {
     donorId: created.donor.id,
     data: { ...parsed.normalized, email: 'vikas.donor@example.org' },
     passwordHash: null,
@@ -383,7 +386,7 @@ test('updateDonorByAdminAtomically updates profile, preserves/changes password, 
   if (!dup.ok) assert.equal(dup.code, 409);
 
   // Non-existent donor ID returns 404
-  const missing = updateDonorByAdminAtomically(db, {
+  const missing = await updateDonorByAdminAtomically(db, {
     donorId: 999,
     data: parsed.normalized,
     passwordHash: null,
@@ -394,36 +397,45 @@ test('updateDonorByAdminAtomically updates profile, preserves/changes password, 
   if (!missing.ok) assert.equal(missing.code, 404);
 });
 
-test('setDonorAccountStatusAtomically soft-deactivates, revokes FCM tokens, preserves history, blocks duplicate email, and reactivates safely', () => {
-  const db = createLegacyTestDb();
+test('setDonorAccountStatusAtomically soft-deactivates, revokes FCM tokens, preserves history, blocks duplicate email, and reactivates safely', async () => {
+  const db = await createLegacyTestDb();
   const parsed = validateAdminDonorInput(VALID_INPUT, 'create', TODAY);
   assert.ok(parsed.valid && parsed.normalized);
 
-  const created = createDonorByAdminAtomically(db, {
+  const created = await createDonorByAdminAtomically(db, {
     data: parsed.normalized,
     passwordHash: hashPassword('StrongPass123!'),
     actorLabel: 'Admin',
     nowIso: '2026-12-17T10:00:00.000Z',
   });
   assert.equal(created.ok, true);
+  if (!created.ok) return;
 
   // Attach FCM token & urgent request response history
   const secretToken = `secret_fcm_${'x'.repeat(50)}`;
-  db.prepare(
-    'INSERT INTO fcm_tokens (user_id, fcm_token, device_label, is_active, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)'
-  ).run(created.donor.user_id, secretToken, 'Chrome', '2026-12-17T10:01:00.000Z', '2026-12-17T10:01:00.000Z');
-  db.prepare(
-    'INSERT INTO urgent_request_responses (request_id, donor_id, response_status, note, responded_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(1, created.donor.id, 'Accepted', 'On the way', '2026-12-17T10:02:00.000Z');
+  await db.run(
+    'INSERT INTO fcm_tokens (user_id, fcm_token, device_label, is_active, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    [
+      created.donor.user_id,
+      secretToken,
+      'Chrome',
+      '2026-12-17T10:01:00.000Z',
+      '2026-12-17T10:01:00.000Z',
+    ]
+  );
+  await db.run(
+    'INSERT INTO urgent_request_responses (request_id, donor_id, response_status, note, responded_at) VALUES (?, ?, ?, ?, ?)',
+    [1, created.donor.id, 'Accepted', 'On the way', '2026-12-17T10:02:00.000Z']
+  );
 
   // Ensure listAdminDonors never leaks password hash or raw FCM token
-  const listedBefore = listAdminDonors(db);
+  const listedBefore = await listAdminDonors(db);
   const serialized = JSON.stringify(listedBefore);
   assert.equal(serialized.includes(secretToken), false);
   assert.equal(serialized.includes('"password"'), false);
 
   // Deactivate
-  const deact = setDonorAccountStatusAtomically(db, {
+  const deact = await setDonorAccountStatusAtomically(db, {
     donorId: created.donor.id,
     targetStatus: 'deactivated',
     reason: 'Relocated abroad',
@@ -431,25 +443,28 @@ test('setDonorAccountStatusAtomically soft-deactivates, revokes FCM tokens, pres
     nowIso: '2026-12-17T10:20:00.000Z',
   });
   assert.equal(deact.ok, true);
+  if (!deact.ok) return;
   assert.equal(deact.revokedTokenCount, 1);
   assert.equal(deact.donor.account_status, 'deactivated');
   assert.equal(deact.donor.availability, 'Unavailable');
   assert.equal(deact.donor.deactivation_reason, 'Relocated abroad');
-  assert.equal(isUserAccountActive(db, created.donor.user_id), false);
+  assert.equal(await isUserAccountActive(db, created.donor.user_id), false);
 
   // FCM tokens deleted, history preserved
-  const tokenCount = db
-    .prepare('SELECT COUNT(*) AS c FROM fcm_tokens WHERE user_id = ?')
-    .get(created.donor.user_id) as unknown as { c: number };
+  const tokenCount = (await db.get<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM fcm_tokens WHERE user_id = ?',
+    [created.donor.user_id]
+  ))!;
   assert.equal(tokenCount.c, 0);
-  const respCount = db
-    .prepare('SELECT COUNT(*) AS c FROM urgent_request_responses WHERE donor_id = ?')
-    .get(created.donor.id) as unknown as { c: number };
+  const respCount = (await db.get<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM urgent_request_responses WHERE donor_id = ?',
+    [created.donor.id]
+  ))!;
   assert.equal(respCount.c, 1);
-  assert.ok(getAdminDonorById(db, created.donor.id));
+  assert.ok(await getAdminDonorById(db, created.donor.id));
 
   // Double deactivate returns 409
-  const deactAgain = setDonorAccountStatusAtomically(db, {
+  const deactAgain = await setDonorAccountStatusAtomically(db, {
     donorId: created.donor.id,
     targetStatus: 'deactivated',
     actorLabel: 'Admin',
@@ -459,7 +474,7 @@ test('setDonorAccountStatusAtomically soft-deactivates, revokes FCM tokens, pres
   if (!deactAgain.ok) assert.equal(deactAgain.code, 409);
 
   // Duplicate email against deactivated user is still blocked
-  const dupDeact = createDonorByAdminAtomically(db, {
+  const dupDeact = await createDonorByAdminAtomically(db, {
     data: parsed.normalized,
     passwordHash: hashPassword('StrongPass123!'),
     actorLabel: 'Admin',
@@ -469,7 +484,7 @@ test('setDonorAccountStatusAtomically soft-deactivates, revokes FCM tokens, pres
   if (!dupDeact.ok) assert.equal(dupDeact.code, 409);
 
   // Editing a deactivated donor cannot flip availability back to Available
-  const editWhileDeact = updateDonorByAdminAtomically(db, {
+  const editWhileDeact = await updateDonorByAdminAtomically(db, {
     donorId: created.donor.id,
     data: { ...parsed.normalized, availability: 'Available' },
     passwordHash: null,
@@ -477,6 +492,7 @@ test('setDonorAccountStatusAtomically soft-deactivates, revokes FCM tokens, pres
     nowIso: '2026-12-17T10:23:00.000Z',
   });
   assert.equal(editWhileDeact.ok, true);
+  if (!editWhileDeact.ok) return;
   assert.equal(editWhileDeact.donor.availability, 'Unavailable');
 
   // shouldNotifyDonor rejects deactivated accounts even if row says Available
@@ -506,30 +522,34 @@ test('setDonorAccountStatusAtomically soft-deactivates, revokes FCM tokens, pres
   );
 
   // Filters work accurately
-  assert.equal(listAdminDonors(db, { account_status: 'deactivated' }).length, 1);
-  assert.equal(listAdminDonors(db, { account_status: 'active' }).length, 1);
-  assert.equal(listAdminDonors(db, { blood_group: 'O+' }).length, 1);
-  assert.equal(listAdminDonors(db, { search: 'kavya' }).length, 1);
-  assert.equal(listAdminDonors(db, { city: 'bengaluru', availability: 'Available' }).length, 1);
+  assert.equal((await listAdminDonors(db, { account_status: 'deactivated' })).length, 1);
+  assert.equal((await listAdminDonors(db, { account_status: 'active' })).length, 1);
+  assert.equal((await listAdminDonors(db, { blood_group: 'O+' })).length, 1);
+  assert.equal((await listAdminDonors(db, { search: 'kavya' })).length, 1);
+  assert.equal(
+    (await listAdminDonors(db, { city: 'bengaluru', availability: 'Available' })).length,
+    1
+  );
 
   // Reactivate preserves Unavailable & revoked tokens
-  const react = setDonorAccountStatusAtomically(db, {
+  const react = await setDonorAccountStatusAtomically(db, {
     donorId: created.donor.id,
     targetStatus: 'active',
     actorLabel: 'Admin',
     nowIso: '2026-12-17T10:25:00.000Z',
   });
   assert.equal(react.ok, true);
+  if (!react.ok) return;
   assert.equal(react.donor.account_status, 'active');
   assert.equal(react.donor.availability, 'Unavailable');
   assert.equal(react.donor.active_device_count, 0);
   assert.equal(react.donor.deactivation_reason, '');
-  assert.equal(isUserAccountActive(db, created.donor.user_id), true);
+  assert.equal(await isUserAccountActive(db, created.donor.user_id), true);
 
   const actions = (
-    db
-      .prepare('SELECT action FROM blood_bank_activity_logs ORDER BY id ASC')
-      .all() as unknown as Array<{ action: string }>
+    await db.all<{ action: string }>(
+      'SELECT action FROM blood_bank_activity_logs ORDER BY id ASC'
+    )
   ).map((r) => r.action);
   assert.deepEqual(actions, [
     'admin_donor_created',

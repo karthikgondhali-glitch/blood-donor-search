@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { BLOOD_GROUPS } from './bloodRules.ts';
+import { createSqliteDb, type AppDb } from './db.ts';
 import { registerDonorAtomically, upsertDonorFcmToken } from './donorDb.ts';
 import {
   buildUrgentPushPayload,
@@ -301,10 +301,9 @@ test('validateDonorPushRegistration enforces granted permission and valid FCM to
   }
 });
 
-function createTestDonorDb(): DatabaseSync {
-  const db = new DatabaseSync(':memory:');
-  db.exec(`
-    PRAGMA foreign_keys = ON;
+async function createTestDonorDb(): Promise<AppDb> {
+  const db = createSqliteDb(':memory:');
+  await db.exec(`
     CREATE TABLE users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -337,10 +336,10 @@ function createTestDonorDb(): DatabaseSync {
   return db;
 }
 
-test('registerDonorAtomically stores user, donor, and FCM token linked to the same user', () => {
-  const db = createTestDonorDb();
+test('registerDonorAtomically stores user, donor, and FCM token linked to the same user', async () => {
+  const db = await createTestDonorDb();
   const token = 'tok_alpha_0123456789abcdefghijklmnopqrstuvwxyz:APA91bTest';
-  const res = registerDonorAtomically(db, {
+  const res = await registerDonorAtomically(db, {
     name: 'Meera Krishnan',
     email: 'meera@example.org',
     passwordHash: 'salt:hash',
@@ -357,24 +356,22 @@ test('registerDonorAtomically stores user, donor, and FCM token linked to the sa
   assert.equal(res.ok, true);
   if (!res.ok) return;
 
-  const user = db.prepare('SELECT id, email, role FROM users').get() as {
+  const user = (await db.get<{
     id: number;
     email: string;
     role: string;
-  };
-  const donor = db
-    .prepare('SELECT user_id, blood_group, availability, can_donate_platelets FROM donors')
-    .get() as {
+  }>('SELECT id, email, role FROM users'))!;
+  const donor = (await db.get<{
     user_id: number;
     blood_group: string;
     availability: string;
     can_donate_platelets: number;
-  };
-  const fcm = db.prepare('SELECT user_id, fcm_token, is_active FROM fcm_tokens').get() as {
+  }>('SELECT user_id, blood_group, availability, can_donate_platelets FROM donors'))!;
+  const fcm = (await db.get<{
     user_id: number;
     fcm_token: string;
     is_active: number;
-  };
+  }>('SELECT user_id, fcm_token, is_active FROM fcm_tokens'))!;
 
   assert.equal(user.id, res.userId);
   assert.equal(user.role, 'donor');
@@ -385,12 +382,12 @@ test('registerDonorAtomically stores user, donor, and FCM token linked to the sa
   assert.equal(fcm.user_id, res.userId);
   assert.equal(fcm.fcm_token, token);
   assert.equal(fcm.is_active, 1);
-  db.close();
+  await db.close();
 });
 
-test('registerDonorAtomically rolls back user and donor completely when token insert fails', () => {
-  const db = createTestDonorDb();
-  db.exec(`
+test('registerDonorAtomically rolls back user and donor completely when token insert fails', async () => {
+  const db = await createTestDonorDb();
+  await db.exec(`
     CREATE TRIGGER fail_token_insert
     BEFORE INSERT ON fcm_tokens
     BEGIN
@@ -398,7 +395,7 @@ test('registerDonorAtomically rolls back user and donor completely when token in
     END;
   `);
 
-  const res = registerDonorAtomically(db, {
+  const res = await registerDonorAtomically(db, {
     name: 'Rollback Donor',
     email: 'rollback@example.org',
     passwordHash: 'salt:hash',
@@ -413,18 +410,18 @@ test('registerDonorAtomically rolls back user and donor completely when token in
   });
 
   assert.deepEqual(res, { ok: false, reason: 'token_failed' });
-  assert.equal((db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c, 0);
-  assert.equal((db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number }).c, 0);
-  assert.equal((db.prepare('SELECT COUNT(*) as c FROM fcm_tokens').get() as { c: number }).c, 0);
-  db.close();
+  assert.equal((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM users'))?.c, 0);
+  assert.equal((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM donors'))?.c, 0);
+  assert.equal((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM fcm_tokens'))?.c, 0);
+  await db.close();
 });
 
-test('registerDonorAtomically rejects duplicate email without storing a new token', () => {
-  const db = createTestDonorDb();
+test('registerDonorAtomically rejects duplicate email without storing a new token', async () => {
+  const db = await createTestDonorDb();
   const token1 = 'tok_first_0123456789abcdefghijklmnopqrstuvwxyz:APA91bTest';
   const token2 = 'tok_second_0123456789abcdefghijklmnopqrstuvwxyz:APA91bTest';
 
-  const first = registerDonorAtomically(db, {
+  const first = await registerDonorAtomically(db, {
     name: 'First Donor',
     email: 'dup@example.org',
     passwordHash: 'salt:hash',
@@ -439,7 +436,7 @@ test('registerDonorAtomically rejects duplicate email without storing a new toke
   });
   assert.equal(first.ok, true);
 
-  const second = registerDonorAtomically(db, {
+  const second = await registerDonorAtomically(db, {
     name: 'Duplicate Donor',
     email: 'dup@example.org',
     passwordHash: 'salt:hash2',
@@ -454,20 +451,20 @@ test('registerDonorAtomically rejects duplicate email without storing a new toke
   });
   assert.deepEqual(second, { ok: false, reason: 'duplicate_email' });
 
-  const tokens = db.prepare('SELECT fcm_token FROM fcm_tokens').all() as Array<{ fcm_token: string }>;
+  const tokens = await db.all<{ fcm_token: string }>('SELECT fcm_token FROM fcm_tokens');
   assert.deepEqual(
     tokens.map((t) => t.fcm_token),
     [token1]
   );
-  assert.equal((db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number }).c, 1);
-  db.close();
+  assert.equal((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM donors'))?.c, 1);
+  await db.close();
 });
 
-test('registerDonorAtomically and upsertDonorFcmToken prevent duplicate tokens and cap at 20', () => {
-  const db = createTestDonorDb();
+test('registerDonorAtomically and upsertDonorFcmToken prevent duplicate tokens and cap at 20', async () => {
+  const db = await createTestDonorDb();
   const sharedToken = 'tok_shared_0123456789abcdefghijklmnopqrstuvwxyz:APA91bTest';
 
-  const d1 = registerDonorAtomically(db, {
+  const d1 = await registerDonorAtomically(db, {
     name: 'Donor One',
     email: 'one@example.org',
     passwordHash: 'salt:hash1',
@@ -480,7 +477,7 @@ test('registerDonorAtomically and upsertDonorFcmToken prevent duplicate tokens a
     deviceLabel: 'Chrome on Linux',
     nowIso: '2026-12-17T10:00:00.000Z',
   });
-  const d2 = registerDonorAtomically(db, {
+  const d2 = await registerDonorAtomically(db, {
     name: 'Donor Two',
     email: 'two@example.org',
     passwordHash: 'salt:hash2',
@@ -497,36 +494,39 @@ test('registerDonorAtomically and upsertDonorFcmToken prevent duplicate tokens a
   assert.equal(d2.ok, true);
   if (!d2.ok) return;
 
-  const rows = db
-    .prepare('SELECT user_id, fcm_token FROM fcm_tokens')
-    .all() as Array<{ user_id: number; fcm_token: string }>;
+  const rows = await db.all<{ user_id: number; fcm_token: string }>(
+    'SELECT user_id, fcm_token FROM fcm_tokens'
+  );
   assert.equal(rows.length, 1);
   assert.equal(rows[0].user_id, d2.userId);
   assert.equal(rows[0].fcm_token, sharedToken);
 
   // Re-upserting same token keeps 1 row, and adding 22 distinct tokens caps at 20
-  db.exec('BEGIN');
-  upsertDonorFcmToken(db, d2.userId, sharedToken, 'Chrome Updated', '2026-12-17T10:06:00.000Z');
-  assert.equal((db.prepare('SELECT COUNT(*) as c FROM fcm_tokens').get() as { c: number }).c, 1);
-  for (let i = 0; i < 22; i += 1) {
-    const padded = String(i).padStart(2, '0');
-    upsertDonorFcmToken(
-      db,
+  await db.transaction(async (tx) => {
+    await upsertDonorFcmToken(
+      tx,
       d2.userId,
-      `tok_cap_${padded}_0123456789abcdefghijklmnopqrstuvwxyz:APA91b`,
-      `Device ${padded}`,
-      `2026-12-17T10:${String(10 + i).padStart(2, '0')}:00.000Z`
+      sharedToken,
+      'Chrome Updated',
+      '2026-12-17T10:06:00.000Z'
     );
-  }
-  db.exec('COMMIT');
+    assert.equal((await tx.get<{ c: number }>('SELECT COUNT(*) as c FROM fcm_tokens'))?.c, 1);
+    for (let i = 0; i < 22; i += 1) {
+      const padded = String(i).padStart(2, '0');
+      await upsertDonorFcmToken(
+        tx,
+        d2.userId,
+        `tok_cap_${padded}_0123456789abcdefghijklmnopqrstuvwxyz:APA91b`,
+        `Device ${padded}`,
+        `2026-12-17T10:${String(10 + i).padStart(2, '0')}:00.000Z`
+      );
+    }
+  });
 
   assert.equal(
-    (
-      db
-        .prepare('SELECT COUNT(*) as c FROM fcm_tokens WHERE user_id = ?')
-        .get(d2.userId) as { c: number }
-    ).c,
+    (await db.get<{ c: number }>('SELECT COUNT(*) as c FROM fcm_tokens WHERE user_id = ?', [d2.userId]))
+      ?.c,
     20
   );
-  db.close();
+  await db.close();
 });

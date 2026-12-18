@@ -1,5 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
 import type { AvailabilityStatus } from './bloodRules.ts';
+import { getUniqueViolationTarget, type DbExecutor } from './db.ts';
 
 export interface RegisterDonorAtomicallyInput {
   name: string;
@@ -20,28 +20,29 @@ export type RegisterDonorAtomicallyResult =
   | { ok: false; reason: 'duplicate_email' | 'token_failed' | 'db_error' };
 
 /**
- * Inserts or updates an FCM token for a donor inside an active SQLite
+ * Inserts or updates an FCM token for a donor inside an active database
  * transaction without creating duplicate token rows, capping at 20 active
  * devices per user.
  */
-export function upsertDonorFcmToken(
-  db: DatabaseSync,
+export async function upsertDonorFcmToken(
+  db: DbExecutor,
   userId: number,
   fcmToken: string,
   deviceLabel: string,
   nowIso: string
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.run(
     `INSERT INTO fcm_tokens (user_id, fcm_token, device_label, is_active, created_at, updated_at)
      VALUES (?, ?, ?, 1, ?, ?)
      ON CONFLICT(fcm_token) DO UPDATE SET
        user_id = excluded.user_id,
        device_label = excluded.device_label,
        is_active = 1,
-       updated_at = excluded.updated_at`
-  ).run(userId, fcmToken, deviceLabel, nowIso, nowIso);
+       updated_at = excluded.updated_at`,
+    [userId, fcmToken, deviceLabel, nowIso, nowIso]
+  );
 
-  db.prepare(
+  await db.run(
     `DELETE FROM fcm_tokens
      WHERE user_id = ?
        AND id NOT IN (
@@ -49,68 +50,57 @@ export function upsertDonorFcmToken(
          WHERE user_id = ?
          ORDER BY updated_at DESC, id DESC
          LIMIT 20
-       )`
-  ).run(userId, userId);
-}
-
-function safeRollback(db: DatabaseSync): void {
-  try {
-    db.exec('ROLLBACK');
-  } catch {
-    // Transaction was already rolled back by SQLite.
-  }
+       )`,
+    [userId, userId]
+  );
 }
 
 /**
  * Atomically creates the user, donor profile, and initial FCM token inside one
- * SQLite transaction. Validates duplicate email and rolls back everything if
+ * transaction. Validates duplicate email and rolls back everything if
  * inserting or updating the FCM token fails so partial accounts cannot exist.
  */
-export function registerDonorAtomically(
-  db: DatabaseSync,
+export async function registerDonorAtomically(
+  db: DbExecutor,
   input: RegisterDonorAtomicallyInput
-): RegisterDonorAtomicallyResult {
-  let stage: 'account' | 'token' = 'account';
-  db.exec('BEGIN IMMEDIATE');
+): Promise<RegisterDonorAtomicallyResult> {
+  const state: { stage: 'account' | 'token' } = { stage: 'account' };
   try {
-    const existing = db
-      .prepare('SELECT id FROM users WHERE LOWER(email) = ?')
-      .get(input.email);
-    if (existing) {
-      safeRollback(db);
-      return { ok: false, reason: 'duplicate_email' };
-    }
-
-    const userResult = db
-      .prepare('INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)')
-      .run(input.name, input.email, input.passwordHash, 'donor');
-    const userId = Number(userResult.lastInsertRowid);
-
-    const donorResult = db
-      .prepare(
-        'INSERT INTO donors (user_id, blood_group, city, phone, availability, can_donate_platelets) VALUES (?, ?, ?, ?, ?, ?)'
-      )
-      .run(
-        userId,
-        input.bloodGroup,
-        input.city,
-        input.phone,
-        input.availability,
-        input.canDonatePlatelets ? 1 : 0
+    return await db.transaction(async (tx) => {
+      const existing = await tx.get<{ id: number }>(
+        'SELECT id FROM users WHERE LOWER(email) = ?',
+        [input.email]
       );
-    const donorId = Number(donorResult.lastInsertRowid);
+      if (existing) {
+        return { ok: false as const, reason: 'duplicate_email' as const };
+      }
 
-    stage = 'token';
-    upsertDonorFcmToken(db, userId, input.fcmToken, input.deviceLabel, input.nowIso);
+      const userId = await tx.insert(
+        'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+        [input.name, input.email, input.passwordHash, 'donor']
+      );
 
-    db.exec('COMMIT');
-    return { ok: true, userId, donorId };
+      const donorId = await tx.insert(
+        'INSERT INTO donors (user_id, blood_group, city, phone, availability, can_donate_platelets) VALUES (?, ?, ?, ?, ?, ?)',
+        [
+          userId,
+          input.bloodGroup,
+          input.city,
+          input.phone,
+          input.availability,
+          input.canDonatePlatelets ? 1 : 0,
+        ]
+      );
+
+      state.stage = 'token';
+      await upsertDonorFcmToken(tx, userId, input.fcmToken, input.deviceLabel, input.nowIso);
+
+      return { ok: true as const, userId, donorId };
+    });
   } catch (err) {
-    safeRollback(db);
-    const message = err instanceof Error ? err.message : '';
-    if (stage === 'account' && /UNIQUE constraint failed:\s*users\.email/i.test(message)) {
+    if (state.stage === 'account' && getUniqueViolationTarget(err) === 'users.email') {
       return { ok: false, reason: 'duplicate_email' };
     }
-    return { ok: false, reason: stage === 'token' ? 'token_failed' : 'db_error' };
+    return { ok: false, reason: state.stage === 'token' ? 'token_failed' : 'db_error' };
   }
 }
